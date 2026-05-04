@@ -50,14 +50,19 @@ Running `quadlet-up up`:
 
 ## Install
 
-Requires Go 1.24+ and a Linux host with podman + systemd at runtime. Builds
-on macOS for cross-compilation; runs on Linux.
+Requires a Linux host with podman + systemd at runtime.
+
+Pre-built `linux/amd64` binaries are attached to each [GitHub
+release](https://github.com/MatthiasGrandl/quadlet-up/releases):
 
 ```bash
-go install github.com/MatthiasGrandl/quadlet-up@latest
+curl -L -o quadlet-up \
+  https://github.com/MatthiasGrandl/quadlet-up/releases/latest/download/quadlet-up-linux-amd64
+chmod +x quadlet-up
+sudo mv quadlet-up /usr/local/bin/
 ```
 
-Or build from source:
+Or build from source (Go 1.26+):
 
 ```bash
 git clone https://github.com/MatthiasGrandl/quadlet-up
