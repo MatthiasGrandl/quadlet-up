@@ -24,19 +24,28 @@ Running `quadlet-up up`:
    build context, honoring `.containerignore`)
 3. Compares against the last applied state stored on disk
 4. Runs `systemctl daemon-reload` so the Quadlet generator regenerates units
-5. In parallel, up to a configurable cap:
+5. Queries `systemctl show` for the live state of every tracked unit so it
+   can also catch drift from changes made outside of `quadlet-up` (a unit
+   that's `failed`, was stopped manually, or whose generator silently
+   dropped the source). Drift detection only applies to long-running kinds
+   (`.container`, `.pod`, `.kube`) — oneshot kinds (`.build`, `.image`,
+   `.volume`, `.network`) go inactive after success by design and are
+   exempt
+6. In parallel, up to a configurable cap:
    - **stops** units whose source file was removed
-   - **restarts** units whose source (or build context) changed
-   - **starts** units that are new
+   - **restarts** units whose source (or build context) changed, or whose
+     live state shows `failed`
+   - **starts** units that are new, or whose live state is `inactive` /
+     `not-loaded` despite the source being unchanged
    - **cascades** restarts to `.container`s that consume a changed `.build`
      (matched by `Image=foo.build` or `Image=` against the build's
      `ImageTag=`)
-6. Tails `journalctl -fu <unit>` while each unit is starting and surfaces the
+7. Tails `journalctl -fu <unit>` while each unit is starting and surfaces the
    latest line under it — so you watch layer pulls, build steps, and notify
    status text in real time
-7. On failure, fetches the recent journal entries for the failed unit and
+8. On failure, fetches the recent journal entries for the failed unit and
    prints them inline (so you don't have to ssh in to find out why)
-8. Persists the new state — *only* for units that actually succeeded. Failed
+9. Persists the new state — *only* for units that actually succeeded. Failed
    units stay marked as needing work so they're retried on the next run.
 
 ## Install
@@ -74,6 +83,7 @@ Global flags:
   --no-prune       Do not stop units whose source files have been removed
   --dry-run        Equivalent to running 'diff'
   --parallel N     Max concurrent systemctl invocations (default 4)
+  --rebuild        Force-restart every .build unit (like compose --build)
   --strict         Exit non-zero when any single unit fails (default off)
 ```
 
@@ -97,6 +107,9 @@ sudo quadlet-up up --system --strict
 
 # wipe everything quadlet-up has been managing
 sudo quadlet-up down --system
+
+# force-rebuild all .build units (like docker compose up --build)
+sudo quadlet-up up --system --rebuild
 ```
 
 ### Build dependencies

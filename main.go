@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/MatthiasGrandl/quadlet-up/internal/plan"
 	"github.com/MatthiasGrandl/quadlet-up/internal/quadlet"
@@ -34,6 +35,7 @@ Global flags:
   --no-prune       Do not stop units whose source files have been removed
   --dry-run        Equivalent to running 'diff'
   --parallel N     Max concurrent systemctl invocations (default 4)
+  --rebuild        Force-restart every .build unit (like compose --build)
   --strict         Exit non-zero when any single unit fails (default off)
 `
 
@@ -88,6 +90,7 @@ func runUp(args []string) {
 	noPrune := fs.Bool("no-prune", false, "do not stop units whose source files were removed")
 	dryRun := fs.Bool("dry-run", false, "show planned actions without executing them")
 	parallel := fs.Int("parallel", 4, "max concurrent systemctl invocations")
+	rebuild := fs.Bool("rebuild", false, "force-restart every .build unit even when unchanged")
 	strict := fs.Bool("strict", false, "exit non-zero on any unit failure")
 	if err := fs.Parse(args); err != nil {
 		exitErr(err)
@@ -96,7 +99,10 @@ func runUp(args []string) {
 	ctx, cancel := signalCtx()
 	defer cancel()
 
-	actions, sources, prev, err := buildPlan(g, !*noPrune)
+	actions, sources, prev, err := buildPlan(ctx, g, plan.Options{
+		Prune:        !*noPrune,
+		ForceRebuild: *rebuild,
+	})
 	if err != nil {
 		exitErr(err)
 	}
@@ -156,7 +162,10 @@ func runDiff(args []string) {
 		exitErr(err)
 	}
 
-	actions, _, _, err := buildPlan(g, !*noPrune)
+	ctx, cancel := signalCtx()
+	defer cancel()
+
+	actions, _, _, err := buildPlan(ctx, g, plan.Options{Prune: !*noPrune})
 	if err != nil {
 		exitErr(err)
 	}
@@ -210,7 +219,7 @@ func runDown(args []string) {
 }
 
 // buildPlan does the discovery + diff + state-load dance shared by up/diff.
-func buildPlan(g *globalFlags, prune bool) ([]plan.Action, []quadlet.Source, *state.State, error) {
+func buildPlan(ctx context.Context, g *globalFlags, opts plan.Options) ([]plan.Action, []quadlet.Source, *state.State, error) {
 	paths, err := g.searchPaths()
 	if err != nil {
 		return nil, nil, nil, err
@@ -227,7 +236,39 @@ func buildPlan(g *globalFlags, prune bool) ([]plan.Action, []quadlet.Source, *st
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	return plan.Compute(sources, prev, prune), sources, prev, nil
+	if opts.Live == nil {
+		opts.Live = fetchLiveStates(ctx, g, sources)
+	}
+	return plan.Compute(sources, prev, opts), sources, prev, nil
+}
+
+// fetchLiveStates queries systemd for each source's unit state. A failure
+// here is non-fatal: we just skip drift detection and fall back to pure
+// source-hash diffing. We use a short timeout so a wedged systemd doesn't
+// stall the apply.
+func fetchLiveStates(ctx context.Context, g *globalFlags, sources []quadlet.Source) plan.LiveStates {
+	if len(sources) == 0 {
+		return nil
+	}
+	units := make([]string, 0, len(sources))
+	for _, s := range sources {
+		units = append(units, s.UnitName())
+	}
+	queryCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	raw, err := systemd.New(g.systemdMode()).States(queryCtx, units)
+	if err != nil {
+		return nil
+	}
+	out := make(plan.LiveStates, len(raw))
+	for u, st := range raw {
+		out[u] = plan.LiveState{
+			Loaded: st.LoadState == "loaded",
+			Active: st.ActiveState == "active" || st.ActiveState == "activating" || st.ActiveState == "reloading",
+			Failed: st.ActiveState == "failed",
+		}
+	}
+	return out
 }
 
 func persistState(

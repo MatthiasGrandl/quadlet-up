@@ -40,9 +40,39 @@ type Action struct {
 	Unit     string
 	Kind     ActionKind
 
-	// Reason is set on cascade-promoted restarts so the UI can label them
-	// "restart (build dep)" instead of an unexplained restart.
+	// Reason is set on cascade- or drift-promoted actions so the UI can label
+	// them ("build dep", "drifted: failed", etc.) instead of presenting an
+	// unexplained restart/start.
 	Reason string
+}
+
+// LiveState records the runtime state of a single unit. Empty values mean
+// "we don't know" — callers may pass a nil/empty LiveStates map to disable
+// drift detection (e.g. when systemctl show failed at the call site).
+type LiveState struct {
+	Loaded bool // LoadState == "loaded"
+	Active bool // ActiveState in {active, activating, reloading}
+	Failed bool // ActiveState == "failed"
+}
+
+// LiveStates indexes LiveState by unit name (e.g. "foo.service").
+type LiveStates map[string]LiveState
+
+// Options controls Compute's diffing behaviour.
+type Options struct {
+	// Prune controls whether sources missing from disk produce Stop actions
+	// for their previously-tracked units.
+	Prune bool
+
+	// Live, when non-nil, enables drift detection: long-running units whose
+	// hash matches but whose runtime state has drifted (failed, inactive,
+	// not-loaded) are promoted to restart/start.
+	Live LiveStates
+
+	// ForceRebuild forces every `.build` whose source is otherwise
+	// up-to-date to Restart anyway, mirroring `docker compose up --build`.
+	// Cascade still applies — dependent containers will follow.
+	ForceRebuild bool
 }
 
 // Compute diffs the desired state (from sources) against the previous state
@@ -50,14 +80,22 @@ type Action struct {
 // dependencies), then restarts, then starts, then skips. Within each bucket
 // entries are sorted by identity for stable display.
 //
-// If prune is false, removed sources do not produce stop actions; the caller
-// will see those entries simply disappear from the next saved state.
+// If opts.Prune is false, removed sources do not produce stop actions; the
+// caller will see those entries simply disappear from the next saved state.
 //
-// Build dependencies cascade: when a `.build` is new or changed, every
-// `.container` whose Image= references that build's identity (foo.build) or
-// any of its declared ImageTag= values is promoted from `up-to-date` to
-// `restart`. This mirrors compose's "rebuild propagates to consumers" UX.
-func Compute(sources []quadlet.Source, prev *state.State, prune bool) []Action {
+// Build dependencies cascade: when a `.build` is new or changed (or forced
+// via opts.ForceRebuild), every `.container` whose Image= references that
+// build's identity (foo.build) or any of its declared ImageTag= values is
+// promoted from `up-to-date` to `restart`. This mirrors compose's "rebuild
+// propagates to consumers" UX.
+//
+// Drift detection: when a long-running source is unchanged but the running
+// unit has drifted (failed, inactive, or unloaded — e.g. someone deployed
+// quadlets outside of quadlet-up and the unit died), we promote the skip to
+// a restart (failed) or start (inactive/not-loaded). Oneshot kinds (build,
+// image, volume, network) are exempt — they go inactive after success by
+// design.
+func Compute(sources []quadlet.Source, prev *state.State, opts Options) []Action {
 	current := make(map[string]quadlet.Source, len(sources))
 	for _, s := range sources {
 		current[s.Identity()] = s
@@ -66,17 +104,22 @@ func Compute(sources []quadlet.Source, prev *state.State, prune bool) []Action {
 	actions := make(map[string]Action, len(current))
 	for id, src := range current {
 		entry, existed := prev.Entries[id]
+		unit := src.UnitName()
 		switch {
 		case !existed:
-			actions[id] = Action{Identity: id, Unit: src.UnitName(), Kind: ActionStart}
+			actions[id] = Action{Identity: id, Unit: unit, Kind: ActionStart}
 		case entry.Hash != src.Hash:
-			actions[id] = Action{Identity: id, Unit: src.UnitName(), Kind: ActionRestart}
+			actions[id] = Action{Identity: id, Unit: unit, Kind: ActionRestart}
+		case opts.ForceRebuild && src.Kind == quadlet.KindBuild:
+			actions[id] = Action{Identity: id, Unit: unit, Kind: ActionRestart, Reason: "forced (--rebuild)"}
+		case src.Kind.LongRunning():
+			actions[id] = driftAdjusted(id, unit, opts.Live)
 		default:
-			actions[id] = Action{Identity: id, Unit: src.UnitName(), Kind: ActionSkip}
+			actions[id] = Action{Identity: id, Unit: unit, Kind: ActionSkip}
 		}
 	}
 
-	if prune {
+	if opts.Prune {
 		for id, entry := range prev.Entries {
 			if _, stillThere := current[id]; stillThere {
 				continue
@@ -111,6 +154,35 @@ func Compute(sources []quadlet.Source, prev *state.State, prune bool) []Action {
 	out = append(out, starts...)
 	out = append(out, skips...)
 	return out
+}
+
+// driftAdjusted decides what to do for a source whose hash hasn't changed:
+// either Skip (it's running fine) or promote to Start/Restart if the unit
+// has drifted from a clean active state since we last applied.
+func driftAdjusted(id, unit string, live LiveStates) Action {
+	a := Action{Identity: id, Unit: unit, Kind: ActionSkip}
+	if live == nil {
+		return a
+	}
+	ls, ok := live[unit]
+	if !ok {
+		return a
+	}
+	switch {
+	case ls.Failed:
+		a.Kind = ActionRestart
+		a.Reason = "drifted: failed"
+	case !ls.Loaded:
+		// Quadlet generator likely couldn't produce a unit. Try to start it
+		// anyway so the failure surfaces in the apply output rather than
+		// being silently glossed over.
+		a.Kind = ActionStart
+		a.Reason = "drifted: unit not loaded"
+	case !ls.Active:
+		a.Kind = ActionStart
+		a.Reason = "drifted: inactive"
+	}
+	return a
 }
 
 // cascadeBuildRestarts promotes container actions from Skip → Restart when a
