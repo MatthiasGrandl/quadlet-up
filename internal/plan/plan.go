@@ -1,0 +1,177 @@
+// Package plan computes the set of systemctl actions required to bring the
+// running system in line with the discovered quadlet sources.
+package plan
+
+import (
+	"sort"
+	"strings"
+
+	"github.com/MatthiasGrandl/quadlet-up/internal/quadlet"
+	"github.com/MatthiasGrandl/quadlet-up/internal/state"
+)
+
+// ActionKind enumerates the operations Apply can perform.
+type ActionKind int
+
+const (
+	ActionStart ActionKind = iota
+	ActionRestart
+	ActionStop
+	ActionSkip // unchanged; surfaced for visibility, not executed
+)
+
+func (a ActionKind) String() string {
+	switch a {
+	case ActionStart:
+		return "start"
+	case ActionRestart:
+		return "restart"
+	case ActionStop:
+		return "stop"
+	case ActionSkip:
+		return "up-to-date"
+	}
+	return "?"
+}
+
+// Action represents one unit's intended state transition.
+type Action struct {
+	Identity string
+	Unit     string
+	Kind     ActionKind
+
+	// Reason is set on cascade-promoted restarts so the UI can label them
+	// "restart (build dep)" instead of an unexplained restart.
+	Reason string
+}
+
+// Compute diffs the desired state (from sources) against the previous state
+// and returns an ordered action list. Order: stops first (drains removed
+// dependencies), then restarts, then starts, then skips. Within each bucket
+// entries are sorted by identity for stable display.
+//
+// If prune is false, removed sources do not produce stop actions; the caller
+// will see those entries simply disappear from the next saved state.
+//
+// Build dependencies cascade: when a `.build` is new or changed, every
+// `.container` whose Image= references that build's identity (foo.build) or
+// any of its declared ImageTag= values is promoted from `up-to-date` to
+// `restart`. This mirrors compose's "rebuild propagates to consumers" UX.
+func Compute(sources []quadlet.Source, prev *state.State, prune bool) []Action {
+	current := make(map[string]quadlet.Source, len(sources))
+	for _, s := range sources {
+		current[s.Identity()] = s
+	}
+
+	actions := make(map[string]Action, len(current))
+	for id, src := range current {
+		entry, existed := prev.Entries[id]
+		switch {
+		case !existed:
+			actions[id] = Action{Identity: id, Unit: src.UnitName(), Kind: ActionStart}
+		case entry.Hash != src.Hash:
+			actions[id] = Action{Identity: id, Unit: src.UnitName(), Kind: ActionRestart}
+		default:
+			actions[id] = Action{Identity: id, Unit: src.UnitName(), Kind: ActionSkip}
+		}
+	}
+
+	if prune {
+		for id, entry := range prev.Entries {
+			if _, stillThere := current[id]; stillThere {
+				continue
+			}
+			actions[id] = Action{Identity: id, Unit: entry.Unit, Kind: ActionStop}
+		}
+	}
+
+	cascadeBuildRestarts(actions, current)
+
+	var stops, restarts, starts, skips []Action
+	for _, a := range actions {
+		switch a.Kind {
+		case ActionStop:
+			stops = append(stops, a)
+		case ActionRestart:
+			restarts = append(restarts, a)
+		case ActionStart:
+			starts = append(starts, a)
+		case ActionSkip:
+			skips = append(skips, a)
+		}
+	}
+	sortByIdentity(stops)
+	sortByIdentity(restarts)
+	sortByIdentity(starts)
+	sortByIdentity(skips)
+
+	out := make([]Action, 0, len(stops)+len(restarts)+len(starts)+len(skips))
+	out = append(out, stops...)
+	out = append(out, restarts...)
+	out = append(out, starts...)
+	out = append(out, skips...)
+	return out
+}
+
+// cascadeBuildRestarts promotes container actions from Skip → Restart when a
+// build they depend on is being (re)built. We don't cascade on Stop: removing
+// a build's source file shouldn't yank dependent containers — they'll fail
+// next time they try to pull the image, and the user can fix manually. That's
+// less surprising than auto-stopping unrelated containers.
+func cascadeBuildRestarts(actions map[string]Action, current map[string]quadlet.Source) {
+	dependents := buildDependents(current)
+	for id, a := range actions {
+		if !strings.HasPrefix(id, "build:") {
+			continue
+		}
+		if a.Kind != ActionStart && a.Kind != ActionRestart {
+			continue
+		}
+		for _, depID := range dependents[id] {
+			da, ok := actions[depID]
+			if !ok || da.Kind != ActionSkip {
+				continue
+			}
+			da.Kind = ActionRestart
+			da.Reason = "build dep " + strings.TrimPrefix(id, "build:")
+			actions[depID] = da
+		}
+	}
+}
+
+// buildDependents indexes which containers depend on which build, by matching
+// each `.container`'s Image= against either the `foo.build` filename form or
+// any of the build's declared ImageTag= values. We also try the common
+// `localhost/<tag>` prefix that podman applies to locally-built images.
+func buildDependents(current map[string]quadlet.Source) map[string][]string {
+	// imageRef → build identity
+	tagToBuild := map[string]string{}
+	for id, src := range current {
+		if src.Kind != quadlet.KindBuild {
+			continue
+		}
+		// foo.build → matches Image=foo.build
+		tagToBuild[src.Name+".build"] = id
+		for _, tag := range src.BuildTags {
+			tagToBuild[tag] = id
+			if !strings.Contains(tag, "/") {
+				tagToBuild["localhost/"+tag] = id
+			}
+		}
+	}
+
+	out := map[string][]string{}
+	for id, src := range current {
+		if src.Kind != quadlet.KindContainer || src.ImageRef == "" {
+			continue
+		}
+		if buildID, ok := tagToBuild[src.ImageRef]; ok {
+			out[buildID] = append(out[buildID], id)
+		}
+	}
+	return out
+}
+
+func sortByIdentity(a []Action) {
+	sort.Slice(a, func(i, j int) bool { return a[i].Identity < a[j].Identity })
+}
