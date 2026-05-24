@@ -53,12 +53,13 @@ Running `quadlet-up up`:
 Requires a Linux host with podman + systemd at runtime.
 
 Pre-built `linux/amd64` binaries are attached to each [GitHub
-release](https://github.com/MatthiasGrandl/quadlet-up/releases) as
-`quadlet-up-linux-amd64.tar.gz`:
+release](https://github.com/MatthiasGrandl/quadlet-up/releases):
 
 ```bash
-curl -L https://github.com/MatthiasGrandl/quadlet-up/releases/latest/download/quadlet-up-linux-amd64.tar.gz \
-  | sudo tar -xz -C /usr/local/bin/
+curl -L -o quadlet-up \
+  https://github.com/MatthiasGrandl/quadlet-up/releases/latest/download/quadlet-up-linux-amd64
+chmod +x quadlet-up
+sudo mv quadlet-up /usr/local/bin/
 ```
 
 Or build from source (Go 1.26+):
