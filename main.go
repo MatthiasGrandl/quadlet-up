@@ -243,9 +243,9 @@ func buildPlan(ctx context.Context, g *globalFlags, opts plan.Options) ([]plan.A
 }
 
 // fetchLiveStates queries systemd for each source's unit state. A failure
-// here is non-fatal: we just skip drift detection and fall back to pure
-// source-hash diffing. We use a short timeout so a wedged systemd doesn't
-// stall the apply.
+// here is non-fatal: we warn to stderr and fall back to pure source-hash
+// diffing (drift detection disabled). We use a short timeout so a wedged
+// systemd doesn't stall the apply.
 func fetchLiveStates(ctx context.Context, g *globalFlags, sources []quadlet.Source) plan.LiveStates {
 	if len(sources) == 0 {
 		return nil
@@ -258,9 +258,17 @@ func fetchLiveStates(ctx context.Context, g *globalFlags, sources []quadlet.Sour
 	defer cancel()
 	raw, err := systemd.New(g.systemdMode()).States(queryCtx, units)
 	if err != nil {
+		fmt.Fprintf(os.Stderr,
+			"quadlet-up: warning: drift detection unavailable (systemctl show failed: %v)\n", err)
 		return nil
 	}
-	out := make(plan.LiveStates, len(raw))
+	// Pre-populate every requested unit with an empty (= not-loaded) state
+	// so a unit that's somehow missing from `systemctl show`'s output still
+	// gets a defined drift outcome rather than silently being skipped.
+	out := make(plan.LiveStates, len(units))
+	for _, u := range units {
+		out[u] = plan.LiveState{}
+	}
 	for u, st := range raw {
 		out[u] = plan.LiveState{
 			Loaded: st.LoadState == "loaded",

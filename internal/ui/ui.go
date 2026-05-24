@@ -93,6 +93,11 @@ type model struct {
 	journalCh     map[int]<-chan string
 	journalCancel map[int]context.CancelFunc
 
+	// in-flight fetchFailureLog Cmds. We defer the final tea.Quit until
+	// they've all reported back so the journal context for failures isn't
+	// dropped on the floor.
+	pendingFailureLogs int
+
 	result Result
 }
 
@@ -219,6 +224,10 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case failureLogMsg:
 		m.steps[msg.idx].failureLog = msg.lines
+		m.pendingFailureLogs--
+		if m.phase == phaseDone && m.pendingFailureLogs == 0 {
+			return m, func() tea.Msg { return allDoneMsg{} }
+		}
 		return m, nil
 
 	case allDoneMsg:
@@ -243,6 +252,7 @@ func (m *model) handleStepDone(msg stepDoneMsg) tea.Cmd {
 		m.result.Failures = append(m.result.Failures, FailedStep{Action: s.action, Err: msg.err})
 		// Fetch recent journal entries asynchronously so the user sees the
 		// actual cause inline. systemctl's own error message is often empty.
+		m.pendingFailureLogs++
 		extra = m.fetchFailureLog(msg.idx)
 	} else {
 		s.status = statusDone
@@ -305,7 +315,13 @@ func (m *model) dispatchMore() tea.Cmd {
 			break // wait for in-flight steps in this phase to finish
 		}
 		if !m.advancePhase() {
-			cmds = append(cmds, func() tea.Msg { return allDoneMsg{} })
+			// All phases done. Hold the final Quit until any pending
+			// failure-log fetches have reported back, otherwise the
+			// journal context renders briefly and then gets swallowed
+			// by tea.Quit.
+			if m.pendingFailureLogs == 0 {
+				cmds = append(cmds, func() tea.Msg { return allDoneMsg{} })
+			}
 			break
 		}
 	}

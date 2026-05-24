@@ -26,13 +26,16 @@ jobs:
           GOOS: linux
           GOARCH: amd64
           CGO_ENABLED: 0
+        run: go build -trimpath -ldflags='-s -w' -o quadlet-up .
+
+      - name: Package
         run: |
-          go build -trimpath -ldflags='-s -w' -o quadlet-up-linux-amd64 .
-          sha256sum quadlet-up-linux-amd64 > quadlet-up-linux-amd64.sha256
+          tar -czf quadlet-up-linux-amd64.tar.gz quadlet-up
+          sha256sum quadlet-up-linux-amd64.tar.gz > quadlet-up-linux-amd64.tar.gz.sha256
 
       - uses: softprops/action-gh-release@v2
         with:
           files: |
-            quadlet-up-linux-amd64
-            quadlet-up-linux-amd64.sha256
+            quadlet-up-linux-amd64.tar.gz
+            quadlet-up-linux-amd64.tar.gz.sha256
           generate_release_notes: true

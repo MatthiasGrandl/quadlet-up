@@ -159,23 +159,26 @@ func Compute(sources []quadlet.Source, prev *state.State, opts Options) []Action
 // driftAdjusted decides what to do for a source whose hash hasn't changed:
 // either Skip (it's running fine) or promote to Start/Restart if the unit
 // has drifted from a clean active state since we last applied.
+//
+// A nil `live` map means "live-state detection is disabled" — return Skip
+// and trust the source hash. A non-nil map with the unit missing means
+// "we asked systemd about this unit and it had no entry", which we treat
+// as not-loaded (and try to start, so the failure surfaces visibly).
 func driftAdjusted(id, unit string, live LiveStates) Action {
 	a := Action{Identity: id, Unit: unit, Kind: ActionSkip}
 	if live == nil {
 		return a
 	}
-	ls, ok := live[unit]
-	if !ok {
-		return a
-	}
+	ls := live[unit] // zero value if absent → caught by !ls.Loaded
 	switch {
 	case ls.Failed:
 		a.Kind = ActionRestart
 		a.Reason = "drifted: failed"
 	case !ls.Loaded:
-		// Quadlet generator likely couldn't produce a unit. Try to start it
-		// anyway so the failure surfaces in the apply output rather than
-		// being silently glossed over.
+		// Quadlet generator likely couldn't produce a unit, or systemd
+		// reported nothing for it. Try to start it anyway so the failure
+		// surfaces in the apply output rather than being silently glossed
+		// over.
 		a.Kind = ActionStart
 		a.Reason = "drifted: unit not loaded"
 	case !ls.Active:
